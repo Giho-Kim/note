@@ -1,0 +1,17 @@
+mode,checkpoint_seed,task,checkpoint,episode_reward_iqm,episode_reward_mean,steps,inference_dataset
+tilt_off,43,walk_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/43/best.pickle,526.3529559825821,526.3529559825821,1000,inference_data.npz
+tilt_off,43,run_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/43/best.pickle,141.30973098774743,141.30973098774743,1000,inference_data.npz
+tilt_off,45,walk_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/45/best.pickle,120.0261307272719,120.02613072727189,1000,inference_data.npz
+tilt_off,42,walk_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/42/best.pickle,486.76492963395793,486.76492963395793,1000,inference_data.npz
+tilt_off,44,walk_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/44/best.pickle,572.1587986693348,572.1587986693348,1000,inference_data.npz
+tilt_on,43,walk_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/43/best.pickle,211.2881820984418,211.2881820984418,1000,inference_data.npz
+tilt_on,42,walk_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/42/best.pickle,697.0498967977946,697.0498967977946,1000,inference_data.npz
+tilt_on,44,run_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/44/best.pickle,162.76322886382798,162.76322886382795,1000,inference_data.npz
+tilt_on,45,run_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/45/best.pickle,174.87434438687387,174.87434438687387,1000,inference_data.npz
+tilt_on,42,run_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/42/best.pickle,243.20692233216445,243.20692233216445,1000,inference_data.npz
+tilt_on,45,walk_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/45/best.pickle,242.50784332060275,242.50784332060275,1000,inference_data.npz
+tilt_off,44,run_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/44/best.pickle,186.8339370370063,186.8339370370063,1000,inference_data.npz
+tilt_off,42,run_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/42/best.pickle,229.31004425162965,229.31004425162965,1000,inference_data.npz
+tilt_on,43,run_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/43/best.pickle,152.79476113105713,152.79476113105713,1000,inference_data.npz
+tilt_off,45,run_backward,downloads/ICLR_FB_tilt_off/fb/walker_10000000/45/best.pickle,155.1556053033756,155.1556053033756,1000,inference_data.npz
+tilt_on,44,walk_backward,downloads/ICLR_FB_tilt_on/fb/walker_10000000/44/best.pickle,467.4966021931344,467.4966021931344,1000,inference_data.npz

@@ -395,16 +395,17 @@ class TDJEPAAgent:
             init_timesteps=init_timesteps,
             num_samples=candidate_size * k,
         )
-        score_repeated, feat_repeated = self.score_and_grad(
-            phi_obs=score_features,
+        score_repeated, feat_repeated = self._tilt_score_rows(
+            rows=score_features,
             z=z_repeated,
         )
         goal_features = feat_repeated.view(candidate_size, k, -1).mean(dim=1)
-        candidate_score = (
-            score_repeated
-            if k == 1
-            else self.score_from_features(goal_features, z_candidates)
-        )
+        if k == 1:
+            candidate_score = score_repeated
+        elif getattr(self.tilt, "score_mode", "leverage") == "td":
+            candidate_score = score_repeated.view(candidate_size, k).mean(dim=1)
+        else:
+            candidate_score = self.score_from_features(goal_features, z_candidates)
         if tilt_selection:
             selected_idx, self.tilt.last_prob_min, self.tilt.last_prob_max = (
                 weighted_select(
@@ -489,6 +490,13 @@ class TDJEPAAgent:
         )
         sphere_count = int((~goal_mask).sum().item())
         score_this_step = self._tilt_score_this_step(step)
+        td_mode = self.tilt is not None and getattr(self.tilt, "score_mode", "leverage") == "td"
+        if td_mode:
+            # TD mode scores candidates on this batch's transitions; the rows
+            # handed to the selector are transition indices, sampled uniformly.
+            self._tilt_td_batch = (phi_obs, action, phi_next_obs, psi_next_obs, discount)
+            td_rows = torch.arange(self.cfg.train.batch_size, device=self.device)
+            td_steps = torch.zeros_like(td_rows)
         if self._tilt_active(step) and sphere_count > 0:
             if init_obs is None:
                 raise ValueError("TD-JEPA tilt requires init_obs during training.")
@@ -500,13 +508,15 @@ class TDJEPAAgent:
                 init_obs = self._model._obs_normalizer(init_obs)
                 init_obs = self._model._augmentator(init_obs)
                 phi_init_obs = self._model._phi_rgb_encoder(init_obs)
+                if td_mode:
+                    phi_init_obs, tilt_init_steps = td_rows, td_steps
                 if score_this_step:
                     _, sphere_features = self.tilt.refresh(
                         init_features=phi_init_obs,
                         init_timesteps=tilt_init_steps,
                         sample_z=lambda size: self._model.sample_z(size, device=self.device),
-                        score_fn=lambda obs_features, z_candidates: self.score_and_grad(
-                            phi_obs=obs_features,
+                        score_fn=lambda rows, z_candidates: self._tilt_score_rows(
+                            rows=rows,
                             z=z_candidates,
                         ),
                         score_from_features_fn=self.score_from_features,
@@ -534,6 +544,8 @@ class TDJEPAAgent:
                 init_obs = self._model._obs_normalizer(init_obs)
                 init_obs = self._model._augmentator(init_obs)
                 phi_init_obs = self._model._phi_rgb_encoder(init_obs)
+            if td_mode:
+                phi_init_obs, tilt_init_steps = td_rows, td_steps
 
         z, goal_features, goal_fraction = self.sample_mixed_z(
             train_goal=psi_next_obs,
@@ -608,6 +620,9 @@ class TDJEPAAgent:
         feature -- split out of score_and_grad so callers that already have a
         feature (e.g. tilt.refresh scoring an average over several states per
         candidate) don't have to rerun the encoder/predictor to rescore it."""
+        if getattr(self.tilt, "score_mode", "leverage") == "norm":
+            query = self.tilt.normalized_features(v_metric)
+            return query.square().sum(dim=1) / self.tilt.n_eff
         with torch.no_grad():
             trace_G = torch.trace(self.tilt.gram)
             lam = torch.maximum(
@@ -630,6 +645,49 @@ class TDJEPAAgent:
         # leverage scale (see TiltLatentSelector.n_eff) so temperature is
         # interpretable against an O(1) score instead of a beta-dependent one.
         return torch.sum(qg * query, dim=1) / self.tilt.n_eff
+
+    def _tilt_score_rows(self, rows, z):
+        """Tilt scorer for the selector: phi features for leverage/norm,
+        transition indices into self._tilt_td_batch for td."""
+        if getattr(self.tilt, "score_mode", "leverage") == "td":
+            return self.td_score_and_features(rows, z)
+        return self.score_and_grad(phi_obs=rows, z=z)
+
+    @torch.no_grad()
+    def td_score_and_features(self, rows, z):
+        """Squared TD error of the task value Q_z(s,a) = Pred_phi(phi(s),a,z)^T z on
+        dataset transitions -- the TD-JEPA predictor residual (the per-sample
+        training loss) projected on z, i.e. the error of the value the actor
+        optimises:
+
+            target  = psi_bar(s') + gamma_t * pess(Pred_phi_bar(phi_bar(s'), pi(s',z), z))
+            delta_i = (Pred_phi_i(phi(s),a,z) - target)^T z,  score = mean_i delta_i^2
+
+        Networks, pessimism and the psi/phi reward embedding follow
+        update_tdjepa_{asym,sym}; a' is the actor's mean action (deterministic
+        scoring, like score_and_grad). The returned feature is the averaged
+        target predictor at (s', pi(s',z)), the same feature type as leverage
+        scoring, so the Gram/diagnostics stay comparable at no extra pass."""
+        phi_obs, action, phi_next_obs, psi_next_obs, discount = (
+            tensor[rows] for tensor in self._tilt_td_batch
+        )
+        next_phi_enc = self._model._target_phi_mlp_encoder(phi_next_obs)
+        actor_in = next_phi_enc if self.cfg.model.actor_use_full_encoder else phi_next_obs
+        next_action = self.sample_action_from_latent(actor_in, z, mean=True)
+        target_preds = self._model._target_phi_predictor(next_phi_enc, z, next_action)
+        if target_preds.ndim == 2:
+            target_preds = target_preds.unsqueeze(0)
+        target_pred = (target_preds[0] if target_preds.shape[0] == 1 else
+                       self.get_targets_uncertainty(
+                           target_preds, self.cfg.train.predictor_pessimism_penalty)[2])
+        reward_enc = (next_phi_enc if self.cfg.model.symmetric
+                      else self._model._target_psi_mlp_encoder(psi_next_obs))
+        target = ((reward_enc + discount * target_pred) * z).sum(-1)
+        preds = self._model._phi_predictor(self._model._phi_mlp_encoder(phi_obs), z, action)
+        if preds.ndim == 2:
+            preds = preds.unsqueeze(0)
+        score = ((preds * z).sum(-1) - target).square().mean(dim=0)
+        return score, target_preds.mean(dim=0)
 
     def score_and_grad(self, phi_obs, z):
         z = z.detach().clone().requires_grad_(True)

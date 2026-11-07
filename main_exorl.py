@@ -29,7 +29,9 @@ parser = ArgumentParser()
 parser.add_argument("algorithm", type=str)
 parser.add_argument("domain_name", type=str)
 parser.add_argument("exploration_algorithm", type=str)
+parser.add_argument("--diagnostic_reference", type=str, default=None, help="Shared observation mean/scale NPZ; enables coverage/reward-gap logs and raw evaluation artifacts")
 parser.add_argument("--tilt", action="store_true")
+parser.add_argument("--tilt_score_mode", choices=["leverage", "norm", "td"], default="leverage", help="norm: squared norm of the same embedding proxy; td: squared TD error of Q_z=F^T z on batch transitions (needs linear selection); both require --tilt")
 parser.add_argument("--tilt_goal", dest="tilt_goal", action="store_true", default=None)
 parser.add_argument("--no-tilt-goal", dest="tilt_goal", action="store_false", default=None)
 parser.add_argument("--tilting_by_z", action="store_true")
@@ -87,6 +89,7 @@ parser.add_argument("--checkpoint_path", type=str, default=None)
 parser.add_argument("--actor_learning_rate", type=float, default=None)
 parser.add_argument("--resume_step", type=int, default=0)
 parser.add_argument("--eval_frequency", type=int, default=None)
+parser.add_argument("--eval_rollouts", type=int, default=None)
 parser.add_argument(
     "--replay_buffer_device",
     type=str,
@@ -174,7 +177,12 @@ tilt_uniform_mix_override = cli_args.pop("tilt_uniform_mix", None)
 z_mix_ratio_override = cli_args.pop("z_mix_ratio", None)
 eval_frequency_override = cli_args.pop("eval_frequency", None)
 actor_learning_rate_override = cli_args.pop("actor_learning_rate", None)
+eval_rollouts_override = cli_args.pop("eval_rollouts", None)
 config.update(cli_args)
+if eval_rollouts_override is not None:
+    if eval_rollouts_override < 1:
+        raise ValueError("eval_rollouts must be positive")
+    config["eval_rollouts"] = eval_rollouts_override
 tilt_defaults_active = args.tilt and args.algorithm in {"fb", "td_jepa"}
 for key, enabled in (
     ("tilt_goal", True),
@@ -844,6 +852,16 @@ if config["checkpoint_path"] is not None:
             tilt_free_compete=config["tilt_free_compete"],
         )
 
+if config["tilt_score_mode"] != "leverage" and (not config["tilt"] or config["tilting_by_z"]):
+    raise ValueError(f"{config['tilt_score_mode']} ablation requires --tilt and embedding scoring (no --tilting_by_z)")
+if config["tilt_score_mode"] == "td" and not config["tilt_linear"]:
+    # Raw squared TD errors have no fixed scale, so a softmax temperature is
+    # meaningless; linear (p proportional to score) is scale-invariant.
+    raise ValueError("td ablation requires linear tilt selection (--tilt_linear)")
+if isinstance(agent, (FB, TDJEPA)) and agent.tilt is not None:
+    agent.tilt.score_mode = config["tilt_score_mode"]
+    agent.tilt.diagnostics_enabled = bool(config["diagnostic_reference"])
+
 workspace = OfflineRLWorkspace(
     reward_constructor=reward_constructor,
     learning_steps=config["learning_steps"],
@@ -862,6 +880,12 @@ workspace = OfflineRLWorkspace(
     save_every=config.get("save_every", False),
 )
 
+if config["diagnostic_reference"] and not isinstance(agent, (FB, TDJEPA)):
+    raise ValueError("Coverage/reward-gap diagnostics currently support FB and TD-JEPA")
+if config["diagnostic_reference"] and config["eval_rollouts"] < 2:
+    raise ValueError("Reward-gap diagnostics require at least two evaluation episodes")
+workspace.diagnostic_reference = config["diagnostic_reference"]
+
 if __name__ == "__main__":
 
     checkpoint_run_name = (
@@ -873,6 +897,7 @@ if __name__ == "__main__":
         )
     )
     checkpoint_dir = model_dir / "checkpoints" / checkpoint_run_name
+    workspace.diagnostic_output_dir = checkpoint_dir / "diagnostics"
     print(f"Saving best and final checkpoints to {checkpoint_dir}")
 
     workspace.train(

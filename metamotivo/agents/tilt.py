@@ -211,6 +211,10 @@ class TiltLatentSelector:
         feature_stats = feat_repeated.view(n_candidates, k, -1).mean(dim=1)
         if k == 1:
             candidate_score = score_repeated
+        elif getattr(self, "score_mode", "leverage") == "td":
+            # TD mode scores are per-transition squared residuals, so the mean
+            # over k transitions is the unbiased estimate of E[delta^2].
+            candidate_score = score_repeated.view(n_candidates, k).mean(dim=1)
         elif score_from_features_fn is not None:
             candidate_score = score_from_features_fn(feature_stats, z_candidates)
         else:
@@ -223,6 +227,21 @@ class TiltLatentSelector:
         selected_idx, self.last_prob_min, self.last_prob_max = weighted_select(
             candidate_score, self.temperature, n, self.uniform_mix, self.linear
         )
+        if getattr(self, "diagnostics_enabled", False):
+            norms = feature_stats.square().sum(dim=1)
+            normalized_norms = self.normalized_features(feature_stats).square().sum(dim=1)
+            directional = candidate_score / normalized_norms.clamp_min(1e-12)
+            self.last_diagnostics = {
+                "feature_scale": float(self.feature_scale()),
+                "candidate_score_per_norm2_mean": float(directional.mean()),
+                "selected_score_per_norm2_mean": float(directional[selected_idx].mean()),
+                "candidate_norm2_mean": float(norms.mean()),
+                "selected_norm2_mean": float(norms[selected_idx].mean()),
+                "candidate_score_mean": float(candidate_score.mean()),
+                "selected_score_mean": float(candidate_score[selected_idx].mean()),
+                "candidate_score_max": float(candidate_score.max()),
+                "candidate_count": n_candidates,
+            }
         self.z = z_candidates[selected_idx]
         self._candidate_z = z_candidates
         self._candidate_score = candidate_score

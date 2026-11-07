@@ -296,14 +296,23 @@ class FB(AbstractAgent):
         # z SELECTION is gated on _tilt_active -- sample_mixed_z falls back to
         # plain sample_z pre-activation, so the pool built here is simply
         # unused (but not wasted) until then.
+        tilt_rows, tilt_timesteps = batch.observations, batch.timesteps
+        if self._tilt_td_mode():
+            # TD mode scores candidates on this batch's transitions, so the
+            # "rows" handed to the selector are transition indices, sampled
+            # uniformly (all-zero timesteps make the geometric weights flat).
+            self._tilt_td_batch = (batch.observations, batch.actions,
+                                   batch.next_observations, batch.discounts)
+            tilt_rows = torch.arange(self.batch_size, device=batch.observations.device)
+            tilt_timesteps = torch.zeros_like(tilt_rows)
         if self.tilt is not None and sphere_count > 0:
             if score_this_step:
                 _, sphere_features = self.tilt.refresh(
-                    init_features=batch.observations,
-                    init_timesteps=batch.timesteps,
+                    init_features=tilt_rows,
+                    init_timesteps=tilt_timesteps,
                     sample_z=lambda size: self.sample_z(size=size),
-                    score_fn=lambda observations, z_candidates: self.score_and_features(
-                        observations=observations,
+                    score_fn=lambda rows, z_candidates: self._tilt_score_rows(
+                        rows=rows,
                         z=z_candidates,
                         step=step,
                     ),
@@ -320,8 +329,8 @@ class FB(AbstractAgent):
                 self.tilt.resample(n=sphere_count)
         zs, goal_features, goal_fraction = self.sample_mixed_z(
             train_goal=backward_input,
-            init_observations=batch.observations,
-            init_timesteps=batch.timesteps,
+            init_observations=tilt_rows,
+            init_timesteps=tilt_timesteps,
             step=step,
             return_goal_features=True,
             mix_indices=mix_indices,
@@ -578,17 +587,18 @@ class FB(AbstractAgent):
             init_timesteps=init_timesteps,
             num_samples=candidate_size * k,
         )
-        score_repeated, feat_repeated = self.score_and_features(
-            observations=score_observations,
+        score_repeated, feat_repeated = self._tilt_score_rows(
+            rows=score_observations,
             z=z_repeated,
             step=step,
         )
         goal_features = feat_repeated.view(candidate_size, k, -1).mean(dim=1)
-        candidate_score = (
-            score_repeated
-            if k == 1
-            else self.score_from_features(goal_features, z_candidates)
-        )
+        if k == 1:
+            candidate_score = score_repeated
+        elif self._tilt_td_mode():
+            candidate_score = score_repeated.view(candidate_size, k).mean(dim=1)
+        else:
+            candidate_score = self.score_from_features(goal_features, z_candidates)
         # Cache regardless of tilt_selection (not just when it's on) so the
         # cheap score=False reuse path and free-competition selection (see
         # _tilt_free_compete_select) both have a fresh goal pool to draw on
@@ -622,6 +632,9 @@ class FB(AbstractAgent):
         need a fresh actor/FB forward pass, split out so callers that already
         have a feature (e.g. tilt.refresh, scoring an average over several
         states per candidate) don't have to rerun the network to rescore it."""
+        if getattr(self.tilt, "score_mode", "leverage") == "norm":
+            query = self.tilt.normalized_features(features)
+            return query.square().sum(dim=1) / self.tilt.n_eff
         trace_g = torch.trace(self.tilt.gram)
         alpha_lam = self._tilt_ridge_alpha * trace_g.item() / self.tilt.gram.shape[0]
         lam = max(alpha_lam, self._tilt_ridge_min)
@@ -645,6 +658,53 @@ class FB(AbstractAgent):
         # leverage scale (see TiltLatentSelector.n_eff) so temperature is
         # interpretable against an O(1) score instead of a beta-dependent one.
         return torch.sum(projected * query, dim=1) / self.tilt.n_eff
+
+    def _tilt_td_mode(self) -> bool:
+        return self.tilt is not None and getattr(self.tilt, "score_mode", "leverage") == "td"
+
+    def _tilt_score_rows(self, rows: torch.Tensor, z: torch.Tensor, step: int):
+        """Tilt scorer for the selector: observations for leverage/norm,
+        transition indices into self._tilt_td_batch for td."""
+        if self._tilt_td_mode():
+            return self.td_score_and_features(rows, z, step)
+        return self.score_and_features(observations=rows, z=z, step=step)
+
+    @torch.no_grad()
+    def td_score_and_features(
+        self,
+        rows: torch.Tensor,
+        z: torch.Tensor,
+        step: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Squared TD error of the task value Q_z(s,a) = F(s,a,z)^T z on dataset
+        transitions (s,a,s') -- the Bellman residual of the successor measure
+        projected on z, i.e. the error of the value the actor optimises.
+
+            delta_i = F_i(s,a,z)^T z - [B(s')^T z + gamma_t * min_j Fbar_j(s',pi(s',z),z)^T z]
+            score   = mean_i delta_i^2 over the two online heads.
+
+        B(s')^T z is the implied reward of z when Cov(B) = I, which the
+        orthonormality loss enforces. Same networks as the FB loss: online F for
+        the prediction, target F/B and min over target heads for the target.
+        a' is the actor's mean action (deterministic scoring, like
+        score_and_features). The returned feature is the averaged target forward
+        embedding at (s', pi(s',z)), so the Gram/diagnostics keep the same
+        feature type as leverage scoring at no extra forward pass."""
+        observations, actions, next_observations, discounts = (
+            tensor[rows] for tensor in self._tilt_td_batch
+        )
+        std = schedule(self.std_dev_schedule, step)
+        next_actions, _ = self.actor(next_observations, z, std, sample=False)
+        target_f1, target_f2 = self.FB.forward_representation_target(
+            observation=next_observations, z=z, action=next_actions
+        )
+        reward = (self.FB.backward_representation_target(next_observations) * z).sum(-1)
+        target_q = torch.min((target_f1 * z).sum(-1), (target_f2 * z).sum(-1))
+        target = reward + discounts.reshape(-1) * target_q
+        f1, f2 = self.FB.forward_representation(observations, actions, z)
+        score = 0.5 * (((f1 * z).sum(-1) - target).square()
+                       + ((f2 * z).sum(-1) - target).square())
+        return score, 0.5 * (target_f1 + target_f2)
 
     @torch.no_grad()
     def score_and_features(

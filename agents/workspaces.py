@@ -223,7 +223,18 @@ class OfflineRLWorkspace(AbstractWorkspace):
                     tasks=tasks,
                     step=i,
                 )
+                selector = getattr(agent, "tilt", None)
+                tilt_metrics.update({f"tilt/sphere_refresh/{key}": value for key, value in
+                                     getattr(selector, "last_diagnostics", {}).items()})
+                self.diagnostic_step = i
                 eval_metrics = self.eval(agent=agent, tasks=tasks)
+                if getattr(self, "diagnostic_reference", None):
+                    import json
+                    diagnostic_dir = getattr(self, "diagnostic_output_dir", self.model_dir / "diagnostics")
+                    diagnostic_dir.mkdir(parents=True, exist_ok=True)
+                    with (diagnostic_dir / "metrics.jsonl").open("a") as handle:
+                        handle.write(json.dumps({"step": i, "config": agent_config,
+                                                 "metrics": {**eval_metrics, **tilt_metrics}}, default=str) + "\n")
                 self._maybe_plot_point_mass_trajectories(
                     agent=agent,
                     tasks=tasks,
@@ -620,6 +631,8 @@ class OfflineRLWorkspace(AbstractWorkspace):
 
             agent.std_dev_schedule = self.eval_std
 
+        diagnostic_path = getattr(self, "diagnostic_reference", None)
+        diagnostic_data = {task: {"observations": [], "rewards": [], "episodes": []} for task in tasks} if diagnostic_path else None
         logger.info("Performing eval rollouts.")
         eval_rewards = {}
         has_goal_distances = self.domain_name == "point_mass_maze" or bool(
@@ -627,7 +640,7 @@ class OfflineRLWorkspace(AbstractWorkspace):
         )
         eval_goal_distances = {} if has_goal_distances else None
         agent.eval()
-        for _ in tqdm(range(self.eval_rollouts)):
+        for rollout_index in tqdm(range(self.eval_rollouts)):
 
             for task in tasks:
                 task_rewards = 0.0
@@ -665,7 +678,14 @@ class OfflineRLWorkspace(AbstractWorkspace):
                             step=None,
                         )
                     timestep = self.env.step(action)
-                    task_rewards += self.reward_functions[task](self.env.physics)
+                    reward = self.reward_functions[task](self.env.physics)
+                    task_rewards += reward
+                    if diagnostic_data is not None:
+                        record = diagnostic_data[task]
+                        record["observations"].append(self._extract_observation(timestep).copy())
+                        record["rewards"].append(float(np.asarray(reward).reshape(-1)[0]))
+                        record["episodes"].append(rollout_index)
+
 
                 if task not in eval_rewards:
                     eval_rewards[task] = []
@@ -688,6 +708,20 @@ class OfflineRLWorkspace(AbstractWorkspace):
             mean_task_reward = stats.trim_mean(rewards, 0.25)  # IQM
             metrics[f"eval/{task}/episode_reward_iqm"] = mean_task_reward
             mean_task_performance += mean_task_reward
+
+        if diagnostic_data is not None:
+            from coverage_diagnostics import summarize
+            import time
+            reference = np.load(diagnostic_path)
+            artifact_dir = getattr(self, "diagnostic_output_dir", self.model_dir / "diagnostics")
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            stamp = f"step{getattr(self, 'diagnostic_step', 'offline')}_{time.time_ns()}"
+            for task, record in diagnostic_data.items():
+                values = summarize(agent, reference=reference, **record)
+                metrics.update({f"eval/{task}/{key}": value for key, value in values.items()})
+                np.savez_compressed(artifact_dir / f"{stamp}_{task}.npz", **record,
+                                    reference_path=str(diagnostic_path), reference_mean=reference["mean"],
+                                    reference_scale=reference["scale"], returns=eval_rewards[task])
 
         # log mean task performance
         metrics["eval/task_reward_iqm"] = mean_task_performance / len(tasks)
