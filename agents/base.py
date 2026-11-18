@@ -708,178 +708,106 @@ class OfflineReplayBuffer(AbstractOfflineReplayBuffer):
             None
         """
 
-        # load offline dataset in the form of episode paths
-        episodes = np.load(dataset_path, allow_pickle=True)
-        episodes = dict(episodes)
-
-        observations = []
-        actions = []
-        rewards = []
-        next_observations = []
-        future_observations = []
-        future_goals = []
-        gciql_goals = []
-        discounts = []
-        not_dones = []
-        physics = []
-        timesteps = []
-
-        # load the episodes
-        for _, episode in tqdm(episodes.items(), desc="Loading episodes from buffer"):
-
-            episode = episode.item()
-
-            # relabel the episode
-            if relabel:
-                episode = self._relabel_episode(reward_constructor, episode, task)
-
-            # store in lists
-            observations.append(
-                torch.as_tensor(episode["observation"][:-1], dtype=torch.float32)
-            )
-            actions.append(
-                torch.as_tensor(episode["action"][1:], dtype=torch.float32)
-            )
-            rewards.append(
-                torch.as_tensor(episode["reward"][1:], dtype=torch.float32)
-            )
-            next_observations.append(
-                torch.as_tensor(episode["observation"][1:], dtype=torch.float32)
-            )
-            discounts.append(
-                torch.as_tensor(
-                    episode["discount"][1:] * self._discount,
-                    dtype=torch.float32,
-                )
-            )
-            physics.append(np.array(episode["physics"][:-1]))
-            timesteps.append(
-                torch.arange(len(episode["observation"]) - 1, dtype=torch.long)
-            )
-            not_done = torch.ones_like(torch.tensor(episode["reward"], dtype=torch.float32))
-            not_done[-1] = 0
-            not_dones.append(not_done)
-
-            # future observations
-            # for each obs we randomly select an observation from the
-            # future of the trajectory according to a geometric dist
-            future_idxs = np.arange(len(episode["observation"]) - 1)
-            future_idxs = future_idxs + np.random.geometric(
-                p=(1 - self._future), size=len(episode["observation"]) - 1
-            )
-            future_idxs = np.clip(
-                future_idxs, 0, len(episode["observation"]) - 2
-            )  # 999
-            future_observations.append(
-                torch.as_tensor(
-                    episode["observation"][future_idxs],
-                    dtype=torch.float32,
-                )
-            )
-            future_goals.append(
-                torch.as_tensor(
-                    episode["observation"][future_idxs],
-                    dtype=torch.float32,
-                ),
-            )
-
-            # get gciql goals
-            random_goal_idxs = np.random.randint(
-                0, len(episode["observation"]) - 1, len(episode["observation"]) - 1
-            )
-            current_goal_idxs = np.arange(len(episode["observation"]) - 1)
-            probs = np.random.random(len(episode["observation"]) - 1)
-            gciql_goal_idxs = np.where(
-                probs < self._p_traj_goal,
-                future_idxs,
-                np.where(
-                    probs < (self._p_traj_goal + self._p_random_goal),
-                    random_goal_idxs,
-                    current_goal_idxs,
-                ),
-            )
-            gciql_goals.append(
-                torch.as_tensor(
-                    episode["observation"][:-1][gciql_goal_idxs],
-                    dtype=torch.float32,
-                )
-            )
-
-        # the below creates a "local" random number generator with fixed seed that
-        # always subsamples the same transitions from the dataset, even if the
-        # global seed is changed
-        rng = np.random.default_rng(42)
-        dataset_length = sum(len(obs) for obs in observations)
-
-        if self.transitions is None:
+        # Keep the archive lazy: never materialize all episodes or concatenate
+        # the full dataset just to retain a small transition subset.
+        with np.load(dataset_path, allow_pickle=True) as episodes:
+            keys = list(episodes.files)
+            lengths = []
+            for key in tqdm(keys, desc="Indexing offline episodes"):
+                episode = episodes[key].item()
+                lengths.append(len(episode["observation"]) - 1)
+            if not lengths or sum(lengths) == 0:
+                raise ValueError("Offline dataset contains no transitions")
+            del episode
+            offsets = np.concatenate(([0], np.cumsum(lengths)))
+            dataset_length = int(offsets[-1])
+            count = dataset_length if self.transitions is None else self.transitions
             logger.info(
-                f"Sampling {dataset_length} transitions from"
-                f" dataset of length {dataset_length}"
+                f"Sampling {count} transitions from dataset of length {dataset_length}"
             )
-            sample_indices = rng.choice(dataset_length, dataset_length, replace=False)
-        else:
-            logger.info(
-                f"Sampling {self.transitions} transitions from"
-                f" dataset of length {dataset_length}"
+            rng = np.random.default_rng(42)
+            sample_indices = rng.choice(dataset_length, count, replace=False)
+            # Only sampled future observations need random-goal replacements.
+            # A subset of a random permutation is a sample without replacement.
+            replace_goal = torch.rand(count).numpy() < self._p_random_goal
+            replacement_rows = np.flatnonzero(replace_goal)
+            random_indices = rng.choice(
+                dataset_length, len(replacement_rows), replace=False
             )
-            sample_indices = rng.choice(dataset_length, self.transitions, replace=False)
+            sample_order = np.argsort(sample_indices)
+            sorted_samples = sample_indices[sample_order]
+            random_order = np.argsort(random_indices)
+            sorted_random = random_indices[random_order]
+            storage = {}
 
-        # concatenate into storage
-        self.storage["observations"] = torch.cat(observations)[sample_indices]
-        self.storage["actions"] = torch.cat(actions)[sample_indices]
-        self.storage["rewards"] = torch.cat(rewards)[sample_indices]
-        self.storage["next_observations"] = torch.cat(next_observations)[sample_indices]
-        self.storage["gciql_goals"] = torch.cat(gciql_goals)[sample_indices]
-        self.storage["future_goals"] = torch.cat(future_goals)[sample_indices]
-        self.storage["discounts"] = torch.cat(discounts)[sample_indices]
-        self.storage["physics"] = np.concatenate(physics)[sample_indices]
-        self.storage["not_dones"] = torch.cat(not_dones)[sample_indices]
-        self.storage["timesteps"] = torch.cat(timesteps)[sample_indices]
+            def store(name, rows, values):
+                if name not in storage:
+                    if name == "physics":
+                        storage[name] = np.empty((count, *values.shape[1:]), dtype=values.dtype)
+                    else:
+                        dtype = torch.long if name == "timesteps" else torch.float32
+                        storage[name] = torch.empty((count, *values.shape[1:]), dtype=dtype)
+                if name == "physics":
+                    storage[name][rows] = values
+                else:
+                    storage[name][rows] = torch.as_tensor(values, dtype=storage[name].dtype)
 
-        # hilp future obs resampling
-        # with probability self._random_goal we replace the future observation
-        # with a random observation from the dataset
-        future_observations = torch.cat(future_observations)
-        if self._p_random_goal > 0:
-            random_observations_idxs = torch.randperm(torch.cat(observations).shape[0])
-            random_observations = torch.cat(observations)[random_observations_idxs]
-            future_observations = torch.where(
-                (torch.rand(size=(future_observations.shape[0],)) < self._p_random_goal).unsqueeze(-1),
-                random_observations,
-                future_observations,
-            )
+            for index, key in enumerate(tqdm(keys, desc="Loading sampled episodes")):
+                lo, hi = offsets[index:index + 2]
+                left, right = np.searchsorted(sorted_samples, [lo, hi])
+                rows = sample_order[left:right]
+                local = sample_indices[rows] - lo
+                rleft, rright = np.searchsorted(sorted_random, [lo, hi])
+                random_rows = replacement_rows[random_order[rleft:rright]]
+                if not len(rows) and not len(random_rows):
+                    continue
+                episode = episodes[key].item()
+                obs = episode["observation"]
+                if len(rows):
+                    if relabel:
+                        episode = self._relabel_episode(reward_constructor, episode, task)
+                    length = lengths[index]
+                    # Generate episode-length index vectors, not dataset-length
+                    # observation/goal tensors. Preserve within-episode goals.
+                    future = np.clip(
+                        np.arange(length) + np.random.geometric(
+                            p=1 - self._future, size=length
+                        ), 0, length - 1
+                    )
+                    random = np.random.randint(0, length, length)
+                    probs = np.random.random(length)
+                    goals = np.where(
+                        probs < self._p_traj_goal, future,
+                        np.where(probs < self._p_traj_goal + self._p_random_goal,
+                                 random, np.arange(length))
+                    )
+                    store("observations", rows, obs[local])
+                    store("next_observations", rows, obs[local + 1])
+                    store("actions", rows, episode["action"][local + 1])
+                    store("rewards", rows, episode["reward"][local + 1])
+                    store("discounts", rows, episode["discount"][local + 1] * self._discount)
+                    store("physics", rows, episode["physics"][local])
+                    store("timesteps", rows, local)
+                    # Terminal flags must use the same transition alignment.
+                    not_done = np.ones_like(episode["reward"][1:], dtype=np.float32)
+                    not_done[-1] = 0
+                    store("not_dones", rows, not_done[local])
+                    store("future_goals", rows, obs[future[local]])
+                    store("gciql_goals", rows, obs[goals[local]])
+                    keep = ~replace_goal[rows]
+                    store("future_observations", rows[keep], obs[future[local[keep]]])
+                if len(random_rows):
+                    local_random = sorted_random[rleft:rright] - lo
+                    store("future_observations", random_rows, obs[local_random])
+                del episode, obs
 
-        self.storage["future_observations"] = future_observations[sample_indices]
-
-        # sub sample only the transitions that satisfy the action condition
+        self.storage = storage
         if action_condition is not None:
             for key, value in action_condition.items():
-                action_condition_idxs = (
-                    torch.where(self.storage["actions"][:, key] > value)[0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
+                keep = torch.where(self.storage["actions"][:, key] > value)[0]
+                for field, values in self.storage.items():
+                    self.storage[field] = values[keep.numpy() if isinstance(values, np.ndarray) else keep]
                 break
-
-            self.storage["observations"] = self.storage["observations"][
-                action_condition_idxs
-            ]
-            self.storage["actions"] = self.storage["actions"][action_condition_idxs]
-            self.storage["rewards"] = self.storage["rewards"][action_condition_idxs]
-            self.storage["next_observations"] = self.storage["next_observations"][
-                action_condition_idxs
-            ]
-            self.storage["discounts"] = self.storage["discounts"][action_condition_idxs]
-            self.storage["physics"] = self.storage["physics"][action_condition_idxs]
-            self.storage["not_dones"] = self.storage["not_dones"][action_condition_idxs]
-            self.storage["timesteps"] = self.storage["timesteps"][action_condition_idxs]
-
-        # move the assembled dataset onto storage_device once, in bulk,
-        # rather than per-field during construction above -- keeps the
-        # concatenation/indexing work above on CPU (fast, and avoids peak
-        # GPU memory from many transient per-episode GPU tensors) while
-        # still landing on GPU if the caller asked for it.
         for key, value in self.storage.items():
             if isinstance(value, torch.Tensor):
                 self.storage[key] = value.to(self.storage_device)
