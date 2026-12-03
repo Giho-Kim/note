@@ -31,6 +31,7 @@ parser.add_argument("domain_name", type=str)
 parser.add_argument("exploration_algorithm", type=str)
 parser.add_argument("--diagnostic_reference", type=str, default=None, help="Shared observation mean/scale NPZ; enables coverage/reward-gap logs and raw evaluation artifacts")
 parser.add_argument("--tilt", action="store_true")
+parser.add_argument("--actor-only", action="store_true", help="Use tilt-selected z only for the actor update (FB and TD-JEPA). Requires --tilt.")
 parser.add_argument("--tilt_score_mode", choices=["leverage", "norm", "td"], default="leverage", help="norm: squared norm of the same embedding proxy; td: squared TD error of Q_z=F^T z on batch transitions (needs linear selection); both require --tilt")
 parser.add_argument("--tilt_goal", dest="tilt_goal", action="store_true", default=None)
 parser.add_argument("--no-tilt-goal", dest="tilt_goal", action="store_false", default=None)
@@ -106,6 +107,8 @@ parser.add_argument(
     ),
 )
 args = parser.parse_args()
+if args.actor_only and (not args.tilt or args.algorithm not in {"fb", "td_jepa"}):
+    parser.error("--actor-only requires --tilt with fb or td_jepa")
 
 if args.wandb_logging == "True":
     args.wandb_logging = True
@@ -860,6 +863,11 @@ if config["tilt_score_mode"] == "td" and not config["tilt_linear"]:
     # Raw squared TD errors have no fixed scale, so a softmax temperature is
     # meaningless; linear (p proportional to score) is scale-invariant.
     raise ValueError("td ablation requires linear tilt selection (--tilt_linear)")
+if isinstance(agent, TDJEPA):
+    agent.agent._tilt_actor_only = config["actor_only"]
+elif isinstance(agent, FB):
+    agent._tilt_actor_only = config["actor_only"]
+
 if isinstance(agent, (FB, TDJEPA)) and agent.tilt is not None:
     agent.tilt.score_mode = config["tilt_score_mode"]
     agent.tilt.diagnostics_enabled = bool(config["diagnostic_reference"])

@@ -289,6 +289,7 @@ class TDJEPAAgent:
         goal_mask: Optional[torch.Tensor] = None,
         score: bool = True,
         *args,
+        use_tilt: bool = True,
         **kwargs,
     ):
         # samples a batch from the z distribution used to update the networks
@@ -299,7 +300,8 @@ class TDJEPAAgent:
             )
         sphere_mask = ~goal_mask
         sphere_count = int(sphere_mask.sum().item())
-        if not self._tilt_active(step):
+        tilt_active = use_tilt and self._tilt_active(step)
+        if not tilt_active:
             z = self._model.sample_z(self.cfg.train.batch_size, device=self.device)
         else:
             if sphere_count > 0 and self.tilt.z.shape[0] != sphere_count:
@@ -316,7 +318,7 @@ class TDJEPAAgent:
         goal_features = None
         goal_fraction = float(goal_mask.float().mean())
         if train_goal is not None:
-            if goal_mask.any() and self._tilt_active(step):
+            if goal_mask.any() and tilt_active:
                 if init_features is None or init_timesteps is None:
                     raise ValueError(
                         "Goal Gram update requires initial-state features and timesteps."
@@ -570,6 +572,9 @@ class TDJEPAAgent:
                 gram_batches.append((goal_features, goal_fraction))
             self.tilt.update_gram(gram_batches)
         z = z.clone()
+        critic_z = z
+        if getattr(self, "_tilt_actor_only", False) and self._tilt_active(step):
+            critic_z = self.sample_mixed_z(train_goal=psi_next_obs, use_tilt=False)
 
         metrics = self.update_tdjepa(
             phi_obs=phi_obs,
@@ -578,7 +583,7 @@ class TDJEPAAgent:
             discount=discount,
             phi_next_obs=phi_next_obs,
             psi_next_obs=psi_next_obs,
-            z=z,
+            z=critic_z,
         )
 
         if self.cfg.train.log_eigvals:

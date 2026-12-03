@@ -357,6 +357,8 @@ class FB(AbstractAgent):
             self.tilt.update_gram(gram_batches)
         actor_zs = zs.clone().requires_grad_(True)
         actor_observations = batch.observations.clone().requires_grad_(True)
+        if getattr(self, "_tilt_actor_only", False) and self._tilt_active(step):
+            zs = self.sample_mixed_z(train_goal=backward_input, use_tilt=False)
 
         # update forward and backward models
         fb_metrics = self.update_fb(
@@ -445,6 +447,8 @@ class FB(AbstractAgent):
         return_goal_features: bool = False,
         mix_indices: Optional[np.ndarray] = None,
         score: bool = True,
+        *,
+        use_tilt: bool = True,
     ):
         if mix_indices is None:
             mix_indices = np.where(
@@ -454,7 +458,8 @@ class FB(AbstractAgent):
         sphere_mask[mix_indices] = False
         sphere_indices = np.flatnonzero(sphere_mask)
 
-        if not self._tilt_active(step):
+        tilt_active = use_tilt and self._tilt_active(step)
+        if not tilt_active:
             zs = self.sample_z(size=self.batch_size)
         else:
             if (
@@ -476,7 +481,6 @@ class FB(AbstractAgent):
         goal_fraction = len(mix_indices) / self.batch_size
         if train_goal is not None:
             if len(mix_indices) > 0:
-                tilt_active = self._tilt_active(step)
                 # Score the goal-candidate pool (and thus feed the shared
                 # Gram, same tilt.gram the sphere pool updates) from step 0 on
                 # scoring steps regardless of tilt_active -- mirrors the
@@ -484,7 +488,7 @@ class FB(AbstractAgent):
                 # scored selection is discarded in favor of a plain backward-
                 # representation z below; only goal_features is kept.
                 scored_mix_zs = None
-                if self.tilt is not None and score:
+                if use_tilt and self.tilt is not None and score:
                     if init_observations is None or init_timesteps is None:
                         raise ValueError(
                             "Goal Gram update requires initial observations and timesteps."
