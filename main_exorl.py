@@ -269,8 +269,8 @@ if tilt_defaults_active:
         if override is None:
             config[key] = default
     if actor_learning_rate_override is None:
-        config["actor_learning_rate"] = 3e-5
-        config["lr_actor"] = 3e-5
+        config["actor_learning_rate"] = 1e-4
+        config["lr_actor"] = 1e-4
 
 config["device"] = torch.device(
     "cuda"
