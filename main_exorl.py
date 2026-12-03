@@ -93,11 +93,11 @@ parser.add_argument("--eval_rollouts", type=int, default=None)
 parser.add_argument(
     "--replay_buffer_device",
     type=str,
-    default="cpu",
+    default=None,
     choices=["cpu", "gpu"],
     help=(
         "Where the offline replay buffer's storage tensors live. 'cpu' "
-        "(default) keeps the full dataset in host RAM and copies each "
+        "keeps the full dataset in host RAM and copies each "
         "sampled batch to the training device every step -- use this if "
         "the dataset doesn't fit in GPU memory. 'gpu' keeps the dataset "
         "resident on the training device, removing the per-step host<->"
@@ -184,6 +184,8 @@ if eval_rollouts_override is not None:
         raise ValueError("eval_rollouts must be positive")
     config["eval_rollouts"] = eval_rollouts_override
 tilt_defaults_active = args.tilt and args.algorithm in {"fb", "td_jepa"}
+if args.replay_buffer_device is None:
+    config["replay_buffer_device"] = "gpu" if tilt_defaults_active else "cpu"
 for key, enabled in (
     ("tilt_goal", True),
     ("tilt_linear", True),
@@ -259,7 +261,7 @@ if tilt_defaults_active:
         "tilt_init_geom_ratio": (tilt_init_geom_ratio_override, 0.96 if is_jaco else 0.99),
         "tilt_ridge_alpha": (tilt_ridge_alpha_override, 1e-2),
         "tilt_ridge_min": (tilt_ridge_min_override, 1e-8),
-        "tilt_start_step": (tilt_start_step_override, 20000 if is_jaco else 200000),
+        "tilt_start_step": (tilt_start_step_override, 20000 if is_jaco or args.domain_name.lower() == "point_mass_maze" else 200000),
         "tilt_refresh_interval": (tilt_refresh_interval_override, 5),
         "tilt_uniform_mix": (tilt_uniform_mix_override, 0.1),
     }
